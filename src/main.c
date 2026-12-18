@@ -1,7 +1,20 @@
 /*
  * ble_beacon_tracker.c — nRF52840 (NCS v3.2.1)
- * EAX implementation verified against PyCryptodome AES.MODE_EAX
- * and Arduino EAX<AES128> library.
+ *
+ * Receiver for TI-stack tags. Advertising payload (29 bytes):
+ *
+ *   [0..8]   02 01 05 19 16 50 4C 52 45   fixed prefix (flags + service data hdr)
+ *   [9..10]  battery (2 bytes, forwarded raw)
+ *   [11..12] random  (2 bytes)
+ *   [13..28] cipher  (16 bytes)
+ *
+ * Tag side:
+ *   session_key = LL_Encrypt(KEY, block(random ^ 0xC0DE))
+ *   cipher      = LL_Encrypt(session_key, plain_id)
+ * Receiver side does the same, then AES-decrypts `cipher` with session_key.
+ *
+ * NOTE: single-block AES has NO authentication. Any packet with the right
+ * prefix "decrypts" to something. See id_plausible().
  */
 
 #include <zephyr/bluetooth/bluetooth.h>
@@ -10,12 +23,10 @@
 #include <psa/crypto.h>
 #include <string.h>
 #include <zephyr/drivers/spi.h>
-// #include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/gpio.h>
 #include <zephyr/sys/printk.h>
 #include <hal/nrf_gpio.h>
 #include <zephyr/init.h>
-// #include <bluetooth/hci.h>
-// #include <mpsl_radio_notification.h>
 
 /* ── SPI slave + INT pin ────────────────────────────────────────── */
 #define INT_PIN  03    /* P0.03 → ESP32 GPIO4
@@ -35,13 +46,6 @@ static const struct gpio_dt_spec at2401c_rxen =
 #define HAS_AT2401C 0
 #endif
 
-/* ── SPI slave config ───────────────────────────────────────────── */
-/*
- * NCS v3.2.1: spi_transceive_signal() is the correct async API.
- * Config must have SPI_OP_MODE_SLAVE — frequency is ignored by SPIS.
- * NULL config in spi_transceive() does NOT work reliably; always
- * pass an explicit config struct.
- */
 static const struct spi_config spis_cfg = {
     .operation = SPI_OP_MODE_SLAVE  |
                  SPI_WORD_SET(8)    |
@@ -56,17 +60,6 @@ static int at2401c_set_rx(void)
     int ret = gpio_pin_set_dt(&at2401c_txen, 0);
     if (ret) return ret;
     return gpio_pin_set_dt(&at2401c_rxen, 1);
-#else
-    return 0;
-#endif
-}
-
-static int __attribute__((unused)) at2401c_set_tx(void)
-{
-#if HAS_AT2401C
-    int ret = gpio_pin_set_dt(&at2401c_rxen, 0);
-    if (ret) return ret;
-    return gpio_pin_set_dt(&at2401c_txen, 1);
 #else
     return 0;
 #endif
@@ -95,33 +88,6 @@ static int at2401c_init(void)
     return 0;
 }
 
-// static K_SEM_DEFINE(radio_idle_sem, 0, 1);
-
-// /* Fires in interrupt context — RADIO just went idle */
-// static void radio_notification_cb(void *context)
-// {
-//     ARG_UNUSED(context);
-//     k_sem_give(&radio_idle_sem);
-// }
-
-// static int init_radio_notification(void)
-// {
-//     /* MPSL_RADIO_NOTIFICATION_TYPE_INT_ON_INACTIVE fires
-//      * when RADIO finishes an event and goes idle          */
-//     int err = mpsl_radio_notification_cfg_set(
-//         MPSL_RADIO_NOTIFICATION_TYPE_INT_ON_INACTIVE,
-//         MPSL_RADIO_NOTIFICATION_DISTANCE_800US,  /* 800µs after radio idle */
-//         radio_notification_cb,
-//         NULL
-//     );
-//     if (err) {
-//         printk("radio notification cfg failed: %d\n", err);
-//         return err;
-//     }
-//     printk("Radio notification ready\n");
-//     return 0;
-// }
-
 /* ── Constants ──────────────────────────────────────────────────── */
 #define BLK                 16
 #define MAX_DEVICES         200
@@ -129,179 +95,216 @@ static int at2401c_init(void)
 #define CLEANUP_PERIOD_S    1
 #define SPI_PKT_SIZE        32
 #define SPI_QUEUE_DEPTH     16
-#define VERBOSE_LOGS        0
+#define VERBOSE_LOGS        1
 
+/* First 9 bytes of the advertising payload (flags + service-data header
+ * + UUIDs 0x504C / 0x5245 as the tag sends them).                      */
 static const uint8_t AD_PREFIX[] = {
-    0x05, 0x09, 0x52, 0x45, 0x50, 0x4c, 0x17, 0xff, 0x05, 0x05
+    0x02, 0x01, 0x05, 0x19, 0x16, 0x50, 0x4C, 0x52, 0x45
 };
-#define AD_PREFIX_LEN       sizeof(AD_PREFIX)
-#define EAX_PAYLOAD_LEN     20
-#define PLAINTEXT_LEN       16
+#define AD_PREFIX_LEN       sizeof(AD_PREFIX)          /* 9  */
+
+#define BATT_LEN            2
+#define RANDOM_LEN          2
+#define CIPHER_LEN          16
 #define DEVICE_ID_LEN       16
+#define TAG_PAYLOAD_LEN     (BATT_LEN + RANDOM_LEN + CIPHER_LEN)   /* 20 */
+#define AD_TOTAL_LEN        (AD_PREFIX_LEN + TAG_PAYLOAD_LEN)      /* 29 */
 
 #define PKT_NEW       0x01
 #define PKT_GONE      0x02
 
-static const uint8_t AES_KEY[16] = {
+/* ── Crypto scheme knobs — must match the tag ───────────────────── */
+
+/* Same value as `key` in the tag firmware. */
+static const uint8_t TAG_KEY[16] = {
     0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,
     0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f
 };
-static const uint8_t NONCE_COUNTER[4] = {0x12, 0x21, 0x12, 0x21};
-static psa_key_id_t aes_key_id;
 
-static bool aes_key_init(void)
+#define RANDOM_XOR_MASK     0xC0DE
+
+/* Byte order of the 2 random bytes inside the advertising packet.
+ * 0: packet[11] = LSB, packet[12] = MSB
+ * 1: packet[11] = MSB, packet[12] = LSB                                */
+#define RANDOM_BIG_ENDIAN   0
+
+/*
+ * TI's LL_Encrypt() implements HCI_LE_Encrypt, which (like Zephyr's
+ * bt_encrypt_le) may byte-reverse key, plaintext and output around a
+ * standard AES-128. I could not verify this for your TI stack version.
+ *   1 = LL_Encrypt reverses all three arrays
+ *   0 = LL_Encrypt is plain AES on the arrays as given
+ * Determine it on the tag with the FIPS-197 vector (see notes):
+ *   key 00 01 .. 0f, pt 00 11 22 .. ff → standard AES = 69 c4 e0 d8 ...
+ *   If LL_Encrypt returns 69 c4 e0 d8 ... → 0, else if it returns the
+ *   reverse (... c5 55 b4 70 ... 5a) / differs → 1.
+ */
+#define TI_LL_REVERSES      1
+
+// static psa_key_id_t root_key_id;
+
+// static void ti_xfrm(const uint8_t in[BLK], uint8_t out[BLK])
+// {
+// #if TI_LL_REVERSES
+//     uint8_t t[BLK];
+//     for (int i = 0; i < BLK; i++) t[i] = in[BLK - 1 - i];
+//     memcpy(out, t, BLK);
+// #else
+//     if (in != out) memcpy(out, in, BLK);
+// #endif
+// }
+
+static psa_key_id_t import_aes_key(const uint8_t raw[BLK], psa_key_usage_t usage)
 {
     psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+    psa_key_id_t id = PSA_KEY_ID_NULL;
+
     psa_set_key_type(&attr,        PSA_KEY_TYPE_AES);
     psa_set_key_bits(&attr,        128);
-    psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_ENCRYPT);
+    psa_set_key_usage_flags(&attr, usage);
     psa_set_key_algorithm(&attr,   PSA_ALG_ECB_NO_PADDING);
 
-    return psa_import_key(&attr, AES_KEY, sizeof(AES_KEY),
-                          &aes_key_id) == PSA_SUCCESS;
+    if (psa_import_key(&attr, raw, BLK, &id) != PSA_SUCCESS) {
+        return PSA_KEY_ID_NULL;
+    }
+    return id;
 }
 
-/* ── Raw AES-ECB single block ───────────────────────────────────── */
-static bool aes_ecb_block(const uint8_t in[BLK], uint8_t out[BLK])
+// static bool aes_key_init(void)
+// {
+//     uint8_t raw[BLK];
+//     ti_xfrm(TAG_KEY, raw);
+//     root_key_id = import_aes_key(raw, PSA_KEY_USAGE_ENCRYPT);
+//     return root_key_id != PSA_KEY_ID_NULL;
+// }
+
+/*
+ * Optional sanity filter. AES-ECB has no MAC, so garbage with the right
+ * 9-byte prefix still produces a 16-byte "ID" and would consume a slot.
+ * Ideas: whitelist of known IDs, magic byte, or CRC8 in the last plaintext
+ * byte (requires a tag-side change). Default: accept everything.
+ */
+static bool id_plausible(const uint8_t id[DEVICE_ID_LEN])
 {
-    psa_cipher_operation_t op = PSA_CIPHER_OPERATION_INIT;
-    psa_status_t s = psa_cipher_encrypt_setup(&op, aes_key_id,
-                                               PSA_ALG_ECB_NO_PADDING);
-    if (s != PSA_SUCCESS) return false;
-
-    size_t out_len = 0, fin_len = 0;
-    s = psa_cipher_update(&op, in, BLK, out, BLK, &out_len);
-    if (s != PSA_SUCCESS) {
-        psa_cipher_abort(&op);
-        return false;
-    }
-    s = psa_cipher_finish(&op, out + out_len, BLK - out_len, &fin_len);
-    return (s == PSA_SUCCESS);
-}
-
-/* ── CMAC (manual, from raw AES-ECB) ───────────────────────────── */
-static bool cmac_raw(const uint8_t *data, size_t data_len,
-                     uint8_t out[BLK])
-{
-    uint8_t L[BLK] = {0};
-    if (!aes_ecb_block(L, L)) return false;
-
-    uint8_t K1[BLK];
-    uint8_t carry = 0;
-    for (int i = BLK - 1; i >= 0; i--) {
-        K1[i] = (L[i] << 1) | carry;
-        carry  = (L[i] >> 7) & 1;
-    }
-    if (carry) K1[BLK - 1] ^= 0x87;
-
-    uint8_t K2[BLK];
-    carry = 0;
-    for (int i = BLK - 1; i >= 0; i--) {
-        K2[i] = (K1[i] << 1) | carry;
-        carry  = (K1[i] >> 7) & 1;
-    }
-    if (carry) K2[BLK - 1] ^= 0x87;
-
-    uint8_t acc[BLK] = {0};
-
-    if (data_len == 0) {
-        uint8_t pad[BLK] = {0x80, 0};
-        for (int i = 0; i < BLK; i++) acc[i] = pad[i] ^ K2[i];
-        return aes_ecb_block(acc, out);
-    }
-
-    size_t full_blocks = data_len / BLK;
-    size_t rem         = data_len % BLK;
-    size_t last_full   = (rem == 0) ? full_blocks - 1 : full_blocks;
-
-    for (size_t b = 0; b < last_full; b++) {
-        for (int i = 0; i < BLK; i++) acc[i] ^= data[b * BLK + i];
-        if (!aes_ecb_block(acc, acc)) return false;
-    }
-
-    uint8_t last[BLK] = {0};
-    if (rem == 0) {
-        memcpy(last, &data[last_full * BLK], BLK);
-        for (int i = 0; i < BLK; i++) last[i] ^= K1[i];
-    } else {
-        memcpy(last, &data[last_full * BLK], rem);
-        last[rem] = 0x80;
-        for (int i = 0; i < BLK; i++) last[i] ^= K2[i];
-    }
-
-    for (int i = 0; i < BLK; i++) acc[i] ^= last[i];
-    return aes_ecb_block(acc, out);
-}
-
-static bool omac_t(uint8_t t,
-                   const uint8_t *data, size_t data_len,
-                   uint8_t out[BLK])
-{
-    uint8_t buf[BLK + EAX_PAYLOAD_LEN];
-    size_t total = BLK + data_len;
-
-    if (data_len > EAX_PAYLOAD_LEN) {
-        return false;
-    }
-
-    memset(buf, 0, BLK);
-    buf[BLK - 1] = t;
-    if (data && data_len > 0) {
-        memcpy(buf + BLK, data, data_len);
-    }
-
-    bool ok = cmac_raw(buf, total, out);
-    return ok;
-}
-
-static bool aes_ctr_run(const uint8_t nonce_block[BLK],
-                         const uint8_t *in, uint8_t *out, size_t len)
-{
-    uint8_t ctr[BLK];
-    memcpy(ctr, nonce_block, BLK);
-
-    size_t pos = 0;
-    while (pos < len) {
-        uint8_t ks[BLK];
-        if (!aes_ecb_block(ctr, ks)) return false;
-
-        size_t chunk = MIN(len - pos, (size_t)BLK);
-        for (size_t i = 0; i < chunk; i++) {
-            out[pos + i] = in[pos + i] ^ ks[i];
-        }
-        pos += chunk;
-
-        for (int i = BLK - 1; i >= 0; i--) {
-            if (++ctr[i]) break;
-        }
-    }
+    ARG_UNUSED(id);
     return true;
 }
 
-static bool eax_decrypt(const uint8_t  salt[2],
-                         const uint8_t  ciphertext[PLAINTEXT_LEN],
-                         const uint8_t  tag_in[2],
-                         uint8_t        plaintext[PLAINTEXT_LEN])
+/*
+ * Mirrors the tag:
+ *   LL_Encrypt(key, {random^0xC0DE, 0 x14}, session_key);
+ *   LL_Encrypt(session_key, plain, cipher);
+ * and inverts the second step.
+ */
+
+ int aes128_encrypt(const uint8_t key[16],
+                   const uint8_t plaintext[16],
+                   uint8_t ciphertext[16])
 {
-    uint8_t nonce[6];
-    memcpy(nonce, NONCE_COUNTER, 4);
-    nonce[4] = salt[0];
-    nonce[5] = salt[1];
+    psa_status_t status;
+    psa_key_id_t key_id;
+    size_t output_len;
 
-    uint8_t N[BLK], H[BLK], C[BLK];
+    psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
 
-    if (!omac_t(0, nonce,      sizeof(nonce),  N)) return false;
-    if (!omac_t(1, NULL,       0,              H)) return false;
-    if (!omac_t(2, ciphertext, PLAINTEXT_LEN,  C)) return false;
+    psa_set_key_type(&attr, PSA_KEY_TYPE_AES);
+    psa_set_key_bits(&attr, 128);
+    psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_ENCRYPT);
+    psa_set_key_algorithm(&attr, PSA_ALG_ECB_NO_PADDING);
 
-    uint8_t tag[BLK];
-    for (int i = 0; i < BLK; i++) tag[i] = N[i] ^ H[i] ^ C[i];
+    status = psa_import_key(
+        &attr,
+        key,
+        16,
+        &key_id
+    );
 
-    if (tag[0] != tag_in[0] || tag[1] != tag_in[1]) {
+    psa_reset_key_attributes(&attr);
+
+    if (status != PSA_SUCCESS) {
+        return -1;
+    }
+
+    status = psa_cipher_encrypt(
+        key_id,
+        PSA_ALG_ECB_NO_PADDING,
+        plaintext,
+        16,
+        ciphertext,
+        16,
+        &output_len
+    );
+
+    psa_destroy_key(key_id);
+
+    if (status != PSA_SUCCESS || output_len != 16) {
+        return -2;
+    }
+
+    return 0;
+}
+static bool tag_decode(const uint8_t rnd[RANDOM_LEN],
+                       const uint8_t cipher[CIPHER_LEN],
+                       uint8_t id[DEVICE_ID_LEN])
+{
+    // printk("tag_decode rnd=%02x%02x cipher=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n",
+    //        rnd[0], rnd[1], cipher[0], cipher[1], cipher[2], cipher[3],
+    //        cipher[4], cipher[5], cipher[6], cipher[7], cipher[8], cipher[9],
+    //        cipher[10], cipher[11], cipher[12], cipher[13], cipher[14],
+    //        cipher[15]);
+    uint16_t r = RANDOM_BIG_ENDIAN ? (uint16_t)((rnd[0] << 8) | rnd[1])
+                                   : (uint16_t)((rnd[1] << 8) | rnd[0]);
+    
+    // printk("tag_decode r=%d\n", r);
+    r ^= RANDOM_XOR_MASK;
+
+    // printk("tag_decode_XOR r=%d\n", r);
+
+    /* 16-byte block the tag must feed to LL_Encrypt: LE image of the
+     * uint16_t, rest zero. (Your current tag code passes a pointer to a
+     * 2-byte variable, so 14 bytes are stack garbage — fix the tag.)   */
+    uint8_t blk[BLK] = {0};
+    blk[0] = (uint8_t)(r & 0xFF);
+    blk[1] = (uint8_t)(r >> 8);
+
+    uint8_t out[BLK];
+
+    // printk("blk:");
+    // for (int i = 0; i < 16; i++) printk("%02x", blk[i]);
+    // printk("\n");
+    size_t  olen = 0;
+
+    /* Step 1: session key (the array LL_Encrypt would hand back) */
+    // if (psa_cipher_encrypt(root_key_id, PSA_ALG_ECB_NO_PADDING,
+    //                        blk, BLK, out, BLK, &olen) != PSA_SUCCESS ||
+    //     olen != BLK) {
+    //     return false;
+    // }
+
+    aes128_encrypt(TAG_KEY, blk, out);
+    // printk("rx skey=");
+    // for (int i = 0; i < 16; i++) printk("%02x", out[i]);
+    // printk("\n");
+
+    /* Step 2: AES-decrypt cipher with that session key */
+    // ti_xfrm(skey, kraw);
+    // psa_key_id_t sk = import_aes_key(out, PSA_KEY_USAGE_DECRYPT);
+    // if (sk == PSA_KEY_ID_NULL) {
+    //     return false;
+    // }
+
+    // ti_xfrm(cipher, in);
+    psa_key_id_t sk = import_aes_key(out, PSA_KEY_USAGE_DECRYPT);
+    psa_status_t s = psa_cipher_decrypt(sk, PSA_ALG_ECB_NO_PADDING,
+                                        cipher, BLK, out, BLK, &olen);
+    psa_destroy_key(sk);
+    if (s != PSA_SUCCESS || olen != BLK) {
         return false;
     }
 
-    return aes_ctr_run(N, ciphertext, plaintext, PLAINTEXT_LEN);
+    // ti_xfrm(out, id);
+    return id_plausible(out);
 }
 
 /* ── SPI packet ─────────────────────────────────────────────────── */
@@ -312,7 +315,8 @@ struct spi_packet {
     int8_t   rssi;
     uint8_t  addr_type;
     uint8_t  addr[6];
-    uint8_t  reserved[6];
+    uint8_t  batt[BATT_LEN];    /* raw bytes from the advert (was reserved[0..1]) */
+    uint8_t  reserved[4];
 } __packed;
 
 BUILD_ASSERT(sizeof(struct spi_packet) == SPI_PKT_SIZE,
@@ -324,7 +328,6 @@ static struct spi_packet tx_buf;
 static uint8_t           rx_buf[SPI_PKT_SIZE];
 
 /* ── SPI TX thread ──────────────────────────────────────────────── */
-/* Semaphore — released by callback when transfer completes */
 static K_SEM_DEFINE(spis_sem, 0, 1);
 static volatile int spis_result;
 
@@ -344,7 +347,6 @@ static void spis_cb(const struct device *dev,
     k_sem_give(&spis_sem);
 }
 
-
 static void spi_tx_thread(void *a, void *b, void *c)
 {
     ARG_UNUSED(a); ARG_UNUSED(b); ARG_UNUSED(c);
@@ -352,31 +354,15 @@ static void spi_tx_thread(void *a, void *b, void *c)
     struct spi_packet pkt;
 
     while (1) {
-        /* 1. Wait for event from crypto handler */
         k_msgq_get(&spi_msgq, &pkt, K_FOREVER);
 
-        /* 2. Copy into TX buffer */
         memcpy(&tx_buf, &pkt, sizeof(pkt));
 
-        /* 3. Set up SPI buffers */
-        struct spi_buf tx_spi_buf = {
-            .buf = &tx_buf,
-            .len = SPI_PKT_SIZE
-        };
-        struct spi_buf rx_spi_buf = {
-            .buf = rx_buf,
-            .len = SPI_PKT_SIZE
-        };
+        struct spi_buf tx_spi_buf = { .buf = &tx_buf, .len = SPI_PKT_SIZE };
+        struct spi_buf rx_spi_buf = { .buf = rx_buf,  .len = SPI_PKT_SIZE };
         struct spi_buf_set tx_set = { .buffers = &tx_spi_buf, .count = 1 };
         struct spi_buf_set rx_set = { .buffers = &rx_spi_buf, .count = 1 };
 
-        // k_sem_take(&radio_idle_sem, K_FOREVER);
-
-        /*
-         * 4. Arm SPIS DMA — spi_transceive_cb() loads tx_buf into
-         *    the peripheral's shift register and returns immediately.
-         *    The callback fires when ESP32 completes the transfer.
-         */
         int ret = spi_transceive_cb(spis_dev, &spis_cfg,
                                     &tx_set, &rx_set,
                                     spis_cb, NULL);
@@ -386,25 +372,15 @@ static void spi_tx_thread(void *a, void *b, void *c)
             continue;
         }
 
-        /*
-         * 5. NOW assert INT — DMA is armed so MISO is driven.
-         *    ESP32 sees rising edge, pulls CS LOW, clocks SPI_PKT_SIZE bytes.
-         *    Callback fires → lowers INT → gives semaphore.
-         */
+        /* DMA armed → now tell the ESP32 */
         gpio_pin_set(gpio_dev, INT_PIN, 1);
         if (VERBOSE_LOGS) {
-            printk("INT asserted slot=%u type=%02x\n",
-                   pkt.slot, pkt.type);
+            printk("INT asserted slot=%u type=%02x\n", pkt.slot, pkt.type);
         }
 
-        /*
-         * 6. Block until callback signals completion.
-         *    5 second timeout guards against ESP32 crash.
-         */
         int sem_ret = k_sem_take(&spis_sem, K_SECONDS(5));
 
         if (sem_ret == -EAGAIN) {
-            /* Timeout — ESP32 never responded */
             gpio_pin_set(gpio_dev, INT_PIN, 0);
             printk("WARN: timeout slot=%u — requeueing\n", pkt.slot);
             k_msgq_put(&spi_msgq, &pkt, K_NO_WAIT);
@@ -413,11 +389,8 @@ static void spi_tx_thread(void *a, void *b, void *c)
                    spis_result, pkt.slot);
             k_msgq_put(&spi_msgq, &pkt, K_NO_WAIT);
             k_sleep(K_MSEC(50));
-        } else {
-            if (VERBOSE_LOGS) {
-                printk("sent type=%02x slot=%u\n",
-                       pkt.type, pkt.slot);
-            }
+        } else if (VERBOSE_LOGS) {
+            printk("sent type=%02x slot=%u\n", pkt.type, pkt.slot);
         }
     }
 }
@@ -437,9 +410,7 @@ static int spi_transport_init(void)
         return -ENODEV;
     }
 
-    /* INT pin — output, start LOW (inactive) */
-    int ret = gpio_pin_configure(gpio_dev, INT_PIN,
-                                 GPIO_OUTPUT_INACTIVE);
+    int ret = gpio_pin_configure(gpio_dev, INT_PIN, GPIO_OUTPUT_INACTIVE);
     if (ret) {
         printk("GPIO configure failed: %d\n", ret);
         return ret;
@@ -451,7 +422,8 @@ static int spi_transport_init(void)
 
 /* ── Enqueue helpers ────────────────────────────────────────────── */
 static void spi_send_new(uint8_t slot, const uint8_t *id,
-                         const bt_addr_le_t *addr, int8_t rssi)
+                         const bt_addr_le_t *addr, int8_t rssi,
+                         const uint8_t batt[BATT_LEN])
 {
     struct spi_packet pkt = {0};
     pkt.type = PKT_NEW;
@@ -460,8 +432,11 @@ static void spi_send_new(uint8_t slot, const uint8_t *id,
     pkt.addr_type = addr->type;
     memcpy(pkt.id, id, DEVICE_ID_LEN);
     memcpy(pkt.addr, addr->a.val, sizeof(pkt.addr));
+    memcpy(pkt.batt, batt, BATT_LEN);
 
-    k_msgq_put(&spi_msgq, &pkt, K_NO_WAIT);
+    if (k_msgq_put(&spi_msgq, &pkt, K_NO_WAIT) != 0) {
+        printk("WARN: spi queue full, NEW slot=%u dropped\n", slot);
+    }
 }
 
 static void spi_send_gone(uint8_t slot, const uint8_t *id)
@@ -471,7 +446,9 @@ static void spi_send_gone(uint8_t slot, const uint8_t *id)
     pkt.slot = slot;
     memcpy(pkt.id, id, DEVICE_ID_LEN);
 
-    k_msgq_put(&spi_msgq, &pkt, K_NO_WAIT);
+    if (k_msgq_put(&spi_msgq, &pkt, K_NO_WAIT) != 0) {
+        printk("WARN: spi queue full, GONE slot=%u dropped\n", slot);
+    }
 }
 
 /* ── Device table ───────────────────────────────────────────────── */
@@ -533,7 +510,7 @@ struct crypto_work_item {
     bt_addr_le_t   addr;
     int8_t         rssi;
     bool           in_use;
-    uint8_t        eax_payload[EAX_PAYLOAD_LEN];
+    uint8_t        payload[TAG_PAYLOAD_LEN];   /* batt | random | cipher */
 };
 
 #define CRYPTO_POOL_SIZE 8
@@ -570,19 +547,27 @@ static void crypto_work_handler(struct k_work *work)
     struct crypto_work_item *item =
         CONTAINER_OF(work, struct crypto_work_item, work);
 
-    const uint8_t *salt       = &item->eax_payload[0];
-    const uint8_t *ciphertext = &item->eax_payload[2];
-    const uint8_t *tag        = &item->eax_payload[18];
+    const uint8_t *batt   = &item->payload[0];
+    const uint8_t *rnd    = &item->payload[BATT_LEN];
+    const uint8_t *cipher = &item->payload[BATT_LEN + RANDOM_LEN];
 
-    uint8_t plaintext[PLAINTEXT_LEN];
+    uint8_t id[DEVICE_ID_LEN];
 
-    if (!eax_decrypt(salt, ciphertext, tag, plaintext)) {
+    
+
+    if (!tag_decode(rnd, cipher, id)) {
         pool_release(item);
         return;
     }
 
+    // printk("DECRYPTED id=%02x%02x%02x%02x%02x%02x%02x%02x"
+    //        "%02x%02x%02x%02x%02x%02x%02x%02x rssi=%d batt=%04x\n",
+    //        id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7],
+    //        id[8], id[9], id[10], id[11], id[12], id[13], id[14], id[15],
+    //        (int)item->rssi, (unsigned int)((batt[1] << 8) | batt[0]));
+
     k_mutex_lock(&dev_mutex, K_FOREVER);
-    struct beacon_entry *e = find_or_alloc(plaintext);
+    struct beacon_entry *e = find_or_alloc(id);
     if (!e) {
         k_mutex_unlock(&dev_mutex);
         printk("WARN: device table full\n");
@@ -592,16 +577,14 @@ static void crypto_work_handler(struct k_work *work)
 
     if (!e->active) {
         e->active = true;
-        memcpy(e->device_id, plaintext, DEVICE_ID_LEN);
+        memcpy(e->device_id, id, DEVICE_ID_LEN);
 
-        spi_send_new(e->slot, e->device_id, &item->addr, item->rssi);
-        printk("NEW  slot=%02u rssi=%d\n",
-               e->slot, (int)item->rssi);
+        spi_send_new(e->slot, e->device_id, &item->addr, item->rssi, batt);
+        printk("NEW  slot=%02u rssi=%d\n", e->slot, (int)item->rssi);
     }
     e->last_seen_s = k_uptime_get_32() / MSEC_PER_SEC;
     if (VERBOSE_LOGS) {
-        printk("PRESENCE slot=%02u rssi=%d\n",
-               e->slot, (int)item->rssi);
+        printk("PRESENCE slot=%02u rssi=%d\n", e->slot, (int)item->rssi);
     }
 
     k_mutex_unlock(&dev_mutex);
@@ -609,20 +592,15 @@ static void crypto_work_handler(struct k_work *work)
 }
 
 static void device_found(const bt_addr_le_t *addr,
-                          int8_t rssi, uint8_t type,
-                          struct net_buf_simple *ad)
+                         int8_t rssi, uint8_t type,
+                         struct net_buf_simple *ad)
 {
-    if (ad->len < AD_PREFIX_LEN + EAX_PAYLOAD_LEN) return;
+    ARG_UNUSED(type);
 
-    const uint8_t *payload = NULL;
-    for (size_t i = 0;
-         i <= ad->len - AD_PREFIX_LEN - EAX_PAYLOAD_LEN; i++) {
-        if (memcmp(&ad->data[i], AD_PREFIX, AD_PREFIX_LEN) == 0) {
-            payload = &ad->data[i + AD_PREFIX_LEN];
-            break;
-        }
-    }
-    if (!payload) return;
+    /* Exact-length + prefix-at-offset-0 check: cheap reject for everything
+     * that isn't one of our tags. */
+    if (ad->len != AD_TOTAL_LEN) return;
+    if (memcmp(ad->data, AD_PREFIX, AD_PREFIX_LEN) != 0) return;
 
     struct crypto_work_item *item = pool_alloc();
     if (!item) {
@@ -631,8 +609,11 @@ static void device_found(const bt_addr_le_t *addr,
     }
     bt_addr_le_copy(&item->addr, addr);
     item->rssi = rssi;
-    printk("#");
-    memcpy(item->eax_payload, payload, EAX_PAYLOAD_LEN);
+    memcpy(item->payload, &ad->data[AD_PREFIX_LEN], TAG_PAYLOAD_LEN);
+    if (VERBOSE_LOGS) {
+        printk("#");
+    }
+
     int ret = k_work_submit_to_queue(&crypto_wq, &item->work);
     if (ret < 0) {
         pool_release(item);
@@ -643,7 +624,6 @@ static void device_found(const bt_addr_le_t *addr,
 int main(void)
 {
     int err;
-    printk("BLE Beacon Tracker (EAX) starting...\n");
 
     for (int i = 0; i < CRYPTO_POOL_SIZE; i++) {
         k_work_init(&crypto_pool[i].work, crypto_work_handler);
@@ -670,16 +650,16 @@ int main(void)
                     K_PRIO_COOP(7), 0, K_NO_WAIT);
     k_thread_name_set(&spi_tx_thread_data, "spi_tx");
 
-    printk("BLE Beacon Tracker (EAX) starting...\n");
+    printk("BLE Beacon Tracker (TI tag, AES-ECB) starting...\n");
 
     if (psa_crypto_init() != PSA_SUCCESS) {
         printk("psa_crypto_init failed\n");
         return 1;
     }
-    if (!aes_key_init()) {
-        printk("AES key import failed\n");
-        return 1;
-    }
+    // if (!aes_key_init()) {
+    //     printk("AES key import failed\n");
+    //     return 1;
+    // }
 
     err = at2401c_init();
     if (err) {
@@ -691,13 +671,20 @@ int main(void)
     if (err) { printk("BT init failed (%d)\n", err); return 1; }
     printk("BT enabled\n");
 
-    // init_radio_notification();  
+    // struct bt_le_scan_param scan_param = {
+    //     .type     = BT_LE_SCAN_TYPE_PASSIVE,
+    //     .options  = BT_LE_SCAN_OPT_CODED,
+    //     .interval = 1000,
+    //     .window   = 1000,
+    // };
 
     struct bt_le_scan_param scan_param = {
-        .type     = BT_LE_SCAN_TYPE_PASSIVE,
-        .options  = BT_LE_SCAN_OPT_FILTER_DUPLICATE,
-        .interval = 1000,
-        .window   = 1000,
+        .type = BT_LE_SCAN_TYPE_PASSIVE,
+        .options = BT_LE_SCAN_OPT_CODED,
+        .interval = 0x0060,
+        .window = 0x0060,
+        .interval_coded = 0x0060,
+        .window_coded = 0x0060,
     };
 
     err = bt_le_scan_start(&scan_param, device_found);
